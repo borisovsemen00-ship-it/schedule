@@ -42,25 +42,28 @@ fun ImportScreen(
     var showPicker by remember { mutableStateOf(false) }
     var rawText by remember { mutableStateOf("") }
     var showRaw by remember { mutableStateOf(false) }
+    var ocrConfidence by remember { mutableStateOf(0) }
+    var ocrStrategy by remember { mutableStateOf("") }
     var editing by remember { mutableStateOf<Pair<Int, Int>?>(null) }
 
     fun recognize(uri: Uri) {
-        status = "Распознаю… может занять до минуты"
+        status = "Улучшаю фото и проверяю несколько вариантов распознавания…"
         blocks = emptyList()
         scope.launch {
             try {
-                val (parsed, raw) = withContext(Dispatchers.IO) {
+                val parsed = withContext(Dispatchers.IO) {
                     val bm = Ocr.loadBitmap(ctx, uri)
-                    val words = Ocr.words(ctx, bm)
-                    Ocr.parse(words, cls, bm.width) to words.joinToString(" ") { it.t }
+                    try { Ocr.recognize(ctx, bm, cls) } finally { bm.recycle() }
                 }
-                rawText = raw
+                rawText = parsed.rawText
                 blocks = parsed.blocks
+                ocrConfidence = parsed.meanConfidence
+                ocrStrategy = parsed.strategy
                 status = when {
                     !parsed.foundTimes -> "Не нашёл время уроков. Попробуй более чёткое фото."
                     !parsed.foundClass -> "Не нашёл точный заголовок класса «$cls». Импорт остановлен, чтобы не захватить соседний класс."
                     parsed.blocks.isEmpty() -> "Заголовок «$cls» найден, но уроки в его колонке не удалось уверенно прочитать. Проверь фото или внеси расписание вручную."
-                    else -> "Найдено блоков: ${parsed.blocks.size}. Проверь каждый урок и назначь день перед сохранением."
+                    else -> "Найдено блоков: ${parsed.blocks.size}. Сверь предметы и назначь день перед сохранением."
                 }
             } catch (e: Throwable) {
                 status = "Не удалось прочитать фото: ${e.message ?: "неизвестная ошибка"}"
@@ -85,6 +88,7 @@ fun ImportScreen(
         item {
             Text("Импорт расписания", style = MaterialTheme.typography.headlineSmall)
             Text("Сначала распознавание, потом проверка и сохранение.", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+            Text("Для фото: снимай сверху без бликов; в кадре должны быть заголовки классов, время и уроки.", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
         }
         item {
             OutlinedTextField(
@@ -98,7 +102,21 @@ fun ImportScreen(
                 Text("Выбрать фото расписания")
             }
         }
-        item { Text(status, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        item {
+            Text(
+                status, fontSize = 13.sp,
+                color = if (status.startsWith("Не") || status.startsWith("Ошибка")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        if (ocrStrategy.isNotEmpty()) item {
+            Card(shape = RoundedCornerShape(14.dp)) {
+                Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text("Режим: $ocrStrategy", fontSize = 12.sp)
+                    Text("Средняя оценка Tesseract: $ocrConfidence из 100", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (ocrConfidence < 50) Text("Распознавание неуверенное. Проверь каждый урок, особенно строки с пометкой.", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                }
+            }
+        }
         if (rawText.isNotEmpty()) item {
             Column {
                 TextButton(onClick = { showRaw = !showRaw }) { Text(if (showRaw) "Скрыть распознанный текст" else "Показать распознанный текст") }
@@ -122,7 +140,13 @@ fun ImportScreen(
                 if (!replaceMode || blockIndex == 0) {
                     Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp)) {
                         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("Блок ${blockIndex + 1}", style = MaterialTheme.typography.titleMedium)
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("Блок ${blockIndex + 1}", style = MaterialTheme.typography.titleMedium)
+                                    Text("Уверенность OCR: ${block.confidence}/100", fontSize = 12.sp, color = if (block.confidence < 50) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                TextButton(onClick = { blocks = blocks.filterIndexed { index, _ -> index != blockIndex } }) { Text("Удалить блок") }
+                            }
                             Text("День недели", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 (1..7).forEach { day ->
@@ -145,10 +169,28 @@ fun ImportScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
                                     Column(Modifier.weight(1f)) {
-                                        Text("${lesson.n}. ${lesson.name}", style = MaterialTheme.typography.bodyLarge)
+                                        Text(
+                                            "${lesson.n}. ${lesson.name.ifBlank { "Предмет не распознан" }}",
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            color = if (lesson.name.isBlank() || lesson.n in block.uncertainLessons) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                                        )
                                         Text(if (lesson.room.isBlank()) "Кабинет не распознан" else "Каб. ${lesson.room}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        if (lesson.n in block.uncertainLessons) Text("Проверь распознанное название", fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
                                     }
                                     Text("Изменить", color = MaterialTheme.colorScheme.primary, fontSize = 12.sp)
+                                }
+                            }
+                            block.unreadableLessons.forEach { lessonNumber ->
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Урок $lessonNumber: текст не распознан", Modifier.weight(1f), color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
+                                    TextButton(onClick = {
+                                        blocks = blocks.toMutableList().also { list ->
+                                            val current = list[blockIndex]
+                                            val added = current.lessons + Lesson(lessonNumber, "", "")
+                                            list[blockIndex] = current.copy(lessons = added, unreadableLessons = current.unreadableLessons - lessonNumber)
+                                            editing = blockIndex to added.lastIndex
+                                        }
+                                    }) { Text("Внести") }
                                 }
                             }
                         }
@@ -158,11 +200,14 @@ fun ImportScreen(
             item {
                 val missingDays = blocks.any { it.detectedDay == null }
                 val duplicateDays = blocks.mapNotNull { it.detectedDay }.groupingBy { it }.eachCount().filterValues { it > 1 }.keys
+                val incomplete = blocks.any { block -> block.lessons.isEmpty() || block.lessons.any { it.name.isBlank() } }
                 if (missingDays) Text("Назначь день каждому блоку.", color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(bottom = 6.dp))
                 if (duplicateDays.isNotEmpty() && !replaceMode) Text("Есть несколько блоков на один день: ${duplicateDays.joinToString { DAYS[it - 1] }}. Проверь, прежде чем сохранять.", color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(bottom = 6.dp))
+                if (incomplete) Text("Исправь или удали все строки без предмета перед сохранением.", color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(bottom = 6.dp))
                 Button(
                     onClick = {
-                        if (blocks.any { it.detectedDay == null }) status = "Сначала назначь день каждому блоку."
+                        if (incomplete) status = "Сначала исправь строки без распознанного предмета."
+                        else if (blocks.any { it.detectedDay == null }) status = "Сначала назначь день каждому блоку."
                         else if (replaceMode && date == null) status = "Сначала выбери дату замены."
                         else if (!replaceMode && duplicateDays.isNotEmpty()) status = "У блоков повторяются дни. Исправь назначение перед сохранением."
                         else if (replaceMode) {
@@ -174,7 +219,7 @@ fun ImportScreen(
                             onChange(d.copy(base = d.base + imported))
                             onDone()
                         }
-                    }, modifier = Modifier.fillMaxWidth(), enabled = !blocks.any { it.lessons.isEmpty() }
+                    }, modifier = Modifier.fillMaxWidth(), enabled = blocks.isNotEmpty() && !incomplete
                 ) { Text("Проверить и сохранить") }
             }
         }
@@ -202,7 +247,11 @@ fun ImportScreen(
                         if (num != null && num in 1..11 && name.isNotBlank()) {
                             blocks = blocks.toMutableList().also { list ->
                                 val b = list[bi]
-                                list[bi] = b.copy(lessons = b.lessons.toMutableList().also { it[li] = Lesson(num, name.trim(), room.trim()) })
+                                list[bi] = b.copy(
+                                    lessons = b.lessons.toMutableList().also { it[li] = Lesson(num, name.trim(), room.trim()) },
+                                    uncertainLessons = b.uncertainLessons - num,
+                                    unreadableLessons = b.unreadableLessons - num
+                                )
                             }
                             editing = null
                         }
@@ -214,7 +263,7 @@ fun ImportScreen(
                             blocks = blocks.toMutableList().also { list ->
                                 val b = list[bi]
                                 val remaining = b.lessons.filterIndexed { index, _ -> index != li }
-                                if (remaining.isEmpty()) list.removeAt(bi) else list[bi] = b.copy(lessons = remaining)
+                                if (remaining.isEmpty()) list.removeAt(bi) else list[bi] = b.copy(lessons = remaining, uncertainLessons = b.uncertainLessons - lesson.n)
                             }
                             editing = null
                         }) { Text("Удалить") }
