@@ -202,12 +202,18 @@ object Ocr {
         return out
     }
 
-    private fun dayAt(headerBand: List<W>): Int? {
-        val tokens = headerBand.map { it.t.lowercase().replace("ё", "е").filter(Char::isLetter) }
-        val matchingDays = dayNames.indices.filter { index ->
-            tokens.any { token -> dayNames[index].any { token == it || token.startsWith(it) } }
-        }
-        return matchingDays.singleOrNull()?.plus(1)
+    private fun dayNumber(text: String): Int? {
+        val token = text.lowercase().replace("ё", "е").filter(Char::isLetter)
+        val matches = dayNames.indices.filter { index -> dayNames[index].any { token == it || token.startsWith(it) } }
+        return matches.singleOrNull()?.plus(1)
+    }
+
+    private fun dayAt(words: List<W>, blockTop: Int, blockBottom: Int, timeColumnLeft: Int, imageWidth: Int): Int? {
+        val marginLeft = timeColumnLeft - (imageWidth * 0.1).toInt()
+        val labels = words.filter { word ->
+            word.r.centerX() in marginLeft until timeColumnLeft && word.r.centerY() in blockTop..blockBottom
+        }.mapNotNull { dayNumber(it.t) }.distinct()
+        return labels.singleOrNull()
     }
 
     private fun parseBell(text: String, byStart: Map<String, Int>): Int? {
@@ -289,7 +295,7 @@ object Ocr {
                 val first = block.first()
                 val localHeaders = allHeaders.filter {
                     it.rect.centerX() >= sectionLeft && it.rect.centerX() < sectionRight &&
-                        it.rect.bottom <= first.top + 30 && first.top - it.rect.bottom <= 650
+                        it.rect.bottom <= first.top + 30
                 }
                 val lineAnchor = localHeaders.maxByOrNull { it.rect.bottom } ?: return@blockLoop
                 val headerLine = allHeaders.filter {
@@ -331,10 +337,9 @@ object Ocr {
                 val cellConfidence = if (usedConfidences.isEmpty()) 0 else usedConfidences.average().roundToInt()
                 val headerConfidence = classHeader.confidence
                 if (lessons.isNotEmpty() || unreadable.isNotEmpty()) {
-                    val headerBand = words.filter {
-                        abs(it.r.centerY() - classHeader.rect.centerY()) <= maxOf(22, classHeader.rect.height() * 3)
-                    }
-                    result.add(ParsedBlock(lessons, dayAt(headerBand), uncertain, unreadable, minOf(cellConfidence, headerConfidence)))
+                    val blockBottom = block.last().top + (block.getOrNull(block.lastIndex - 1)?.let { block.last().top - it.top } ?: 90)
+                    val day = dayAt(words, block.first().top, blockBottom, column.minOf { it.left }, imageWidth)
+                    result.add(ParsedBlock(lessons, day, uncertain, unreadable, minOf(cellConfidence, headerConfidence)))
                 }
             }
         }
