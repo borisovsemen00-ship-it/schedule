@@ -6,13 +6,13 @@
     android:padding="16dp"
     android:background="@drawable/widget_bg">
     <TextView android:id="@+id/w_label" android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:textColor="#7C9CFF" android:textSize="11sp" android:textStyle="bold" android:letterSpacing="0.1" />
+        android:textColor="#F19AB4" android:textSize="11sp" android:textStyle="bold" android:letterSpacing="0.1" />
     <TextView android:id="@+id/w_now" android:layout_width="match_parent" android:layout_height="wrap_content"
         android:textColor="#FFFFFF" android:textSize="21sp" android:textStyle="bold" android:maxLines="2" />
     <TextView android:id="@+id/w_sub" android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:textColor="#B8BED6" android:textSize="13sp" android:layout_marginBottom="8dp" />
+        android:textColor="#C9AAB6" android:textSize="13sp" android:layout_marginBottom="8dp" />
     <TextView android:id="@+id/w_n1" android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:textColor="#E3E6F5" android:textSize="13sp" android:maxLines="1" android:layout_marginTop="2dp" />
+        android:textColor="#F3DDE5" android:textSize="13sp" android:maxLines="1" android:layout_marginTop="2dp" />
     <TextView android:id="@+id/w_n2" android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:textColor="#8A90AD" android:textSize="13sp" android:maxLines="1" android:layout_marginTop="2dp" />
+        android:textColor="#B798A5" android:textSize="13sp" android:maxLines="1" android:layout_marginTop="2dp" />
 </LinearLayout>

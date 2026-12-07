@@ -1,33 +1,32 @@
-
-name: Export project sources
+name: Verify source archive
 
 on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  export:
+  verify:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - uses: actions/checkout@v4
+      - name: Checkout authoritative Android sources
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-
-      - name: Extract project.zip
+          ref: source-export
+          path: authoritative
+      - name: Check that project.zip matches the Android sources
         run: |
-          mkdir -p /tmp/schedule-project source-export
+          mkdir -p /tmp/schedule-project
           unzip -q project.zip -d /tmp/schedule-project
-          cp -a /tmp/schedule-project/. source-export/
-
-      - name: Publish sources
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add source-export
-          git commit -m "Export project.zip sources"
-          git push --force origin HEAD:source-export
-
- 
+          if [ -f source-export/settings.gradle.kts ]; then
+            source_dir="source-export"
+          else
+            source_dir="authoritative/source-export"
+          fi
+          if ! diff -qr /tmp/schedule-project "$source_dir"; then
+            echo "project.zip is stale; it does not match the authoritative Android sources." >&2
+            exit 1
+          fi
+          echo "project.zip matches source-export."

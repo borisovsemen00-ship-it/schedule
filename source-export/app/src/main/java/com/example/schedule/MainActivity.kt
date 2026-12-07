@@ -1,5 +1,7 @@
 package com.example.schedule
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -18,8 +20,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -29,50 +29,79 @@ import kotlinx.coroutines.delay
 import java.time.*
 
 class MainActivity : ComponentActivity() {
+    private var sharedImage by mutableStateOf<Uri?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { App() }
+        sharedImage = imageFrom(intent)
+        setContent { App(sharedImage) { sharedImage = null } }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        sharedImage = imageFrom(intent)
+    }
+
+    private fun imageFrom(intent: Intent?): Uri? {
+        if (intent?.action != Intent.ACTION_SEND || intent.type?.startsWith("image/") != true) return null
+        @Suppress("DEPRECATION")
+        val extra = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+        return extra ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
     }
 }
 
-private val PALETTE = listOf(0xFF7C9CFF, 0xFFFF8A80, 0xFF80E0A0, 0xFFFFD54F, 0xFFCE93D8, 0xFF4DD0E1, 0xFFFFAB91, 0xFFA5D6A7)
-fun colorOf(name: String) = Color(PALETTE[Math.abs(name.hashCode()) % PALETTE.size])
+private val PALETTE = listOf(0xFFF19AB4, 0xFFE783A3, 0xFFF4ADC0, 0xFFD66E91, 0xFFF3C0CE)
+fun colorOf(name: String) = Color(PALETTE[Math.floorMod(name.hashCode(), PALETTE.size)])
 
 @Composable
 fun AppTheme(content: @Composable () -> Unit) = MaterialTheme(
     colorScheme = darkColorScheme(
-        primary = Color(0xFF7C9CFF), background = Color(0xFF0E1120), surface = Color(0xFF171B2E),
-        surfaceVariant = Color(0xFF222741), onSurface = Color.White, onBackground = Color.White
+        primary = Color(0xFFF19AB4), onPrimary = Color(0xFF32121F),
+        secondary = Color(0xFFD887A1), onSecondary = Color(0xFF32121F),
+        background = Color(0xFF160D13), surface = Color(0xFF21151D),
+        surfaceVariant = Color(0xFF30202A), onSurface = Color(0xFFFFF5F8), onBackground = Color(0xFFFFF5F8),
+        onSurfaceVariant = Color(0xFFC9AAB6), error = Color(0xFFFF9EAA), outline = Color(0xFF76515F)
     ),
     content = content
 )
 
 @Composable
-fun App() {
+fun App(sharedUri: Uri? = null, onSharedUriHandled: () -> Unit = {}) {
     val ctx = LocalContext.current
     var d by remember { mutableStateOf(Store.load(ctx)) }
     var tab by remember { mutableStateOf(0) }
     val change = { nd: Data -> d = nd; Store.save(ctx, nd); ScheduleWidget.refresh(ctx) }
     LaunchedEffect(Unit) { ScheduleWidget.refresh(ctx) }
+    LaunchedEffect(sharedUri) { if (sharedUri != null) tab = 2 }
     AppTheme {
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
             bottomBar = {
-                NavigationBar {
-                    NavigationBarItem(tab == 0, { tab = 0 }, icon = { Text("📅") }, label = { Text("Сегодня") })
-                    NavigationBarItem(tab == 1, { tab = 1 }, icon = { Text("✏️") }, label = { Text("Редактор") })
-                    NavigationBarItem(tab == 2, { tab = 2 }, icon = { Text("📷") }, label = { Text("Фото") })
+                NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                    NavigationBarItem(tab == 0, { tab = 0 }, icon = { Text("📅") }, label = { Text("Сегодня") }, colors = navColors())
+                    NavigationBarItem(tab == 1, { tab = 1 }, icon = { Text("✏️") }, label = { Text("Редактор") }, colors = navColors())
+                    NavigationBarItem(tab == 2, { tab = 2 }, icon = { Text("📷") }, label = { Text("Фото") }, colors = navColors())
                 }
             }
         ) { p ->
             Box(Modifier.padding(p)) { when (tab) {
                     0 -> TodayScreen(d)
                     1 -> EditScreen(d, change)
-                    else -> ImportScreen(d, change) { tab = 1 }
+                    else -> ImportScreen(d, change, { tab = 1 }, sharedUri, onSharedUriHandled)
                 } }
         }
     }
 }
+
+@Composable
+private fun navColors() = NavigationBarItemDefaults.colors(
+    selectedIconColor = MaterialTheme.colorScheme.onPrimary,
+    selectedTextColor = MaterialTheme.colorScheme.primary,
+    indicatorColor = MaterialTheme.colorScheme.primary,
+    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+)
 
 @Composable
 fun LessonCard(s: Lesson, active: Boolean, modifier: Modifier = Modifier) {
@@ -87,7 +116,7 @@ fun LessonCard(s: Lesson, active: Boolean, modifier: Modifier = Modifier) {
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(s.name, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-            Text("${s.n} урок · каб. ${s.room}", fontSize = 12.sp, color = Color.Gray)
+            Text("${s.n} урок · каб. ${s.room}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Text("${hmt(st)}–${hmt(en)}", fontSize = 13.sp, color = c)
     }
@@ -101,7 +130,7 @@ fun TimelineRow(s: Slot, now: LocalDateTime) {
     Row(Modifier.fillMaxWidth().alpha(if (done) .4f else 1f), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.width(50.dp)) {
             Text(hm(s.start), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-            Text(hm(s.end), fontSize = 11.sp, color = Color.Gray)
+            Text(hm(s.end), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Box(Modifier.size(10.dp).clip(CircleShape).background(c))
         Spacer(Modifier.width(10.dp))
@@ -113,7 +142,7 @@ fun TimelineRow(s: Slot, now: LocalDateTime) {
         ) {
             Column(Modifier.weight(1f)) {
                 Text(s.l.name, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                Text("${s.l.n} урок" + if (done) " · прошёл" else "", fontSize = 11.sp, color = Color.Gray)
+                Text("${s.l.n} урок" + if (done) " · прошёл" else "", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Text(s.l.room, color = c, fontWeight = FontWeight.Bold, fontSize = 15.sp)
         }
@@ -132,7 +161,6 @@ fun TodayScreen(d: Data) {
     val next = fut.firstOrNull()
     val w = widgetState(d, now)
     val replaced = d.ov.containsKey(date.toString())
-    val accent = colorOf((cur ?: next)?.l?.name ?: "x")
     val tomorrow = slots(d, date.plusDays(1), 1)
 
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -144,14 +172,14 @@ fun TodayScreen(d: Data) {
                 Text(
                     if (todaySlots.isEmpty()) "Сегодня уроков нет 🎉"
                     else "Уроков: ${todaySlots.size} · ${hm(todaySlots.first().start)}–${hm(todaySlots.last().end)}" + if (replaced) " · замена" else "",
-                    fontSize = 13.sp, color = Color.Gray
+                    fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
         item {
             Column(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp))
-                    .background(Brush.linearGradient(listOf(lerp(Color(0xFF1A1F3D), accent, .5f), Color(0xFF141830))))
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
                     .padding(20.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -161,7 +189,7 @@ fun TodayScreen(d: Data) {
                     Spacer(Modifier.weight(1f))
                     if (cur != null) Text(mins(Duration.between(now, cur.end).toMinutes() + 1), fontSize = 20.sp, fontWeight = FontWeight.Bold)
                     else if (next != null && next.start.toLocalDate() == date)
-                        Text("через " + mins(Duration.between(now, next.start).toMinutes() + 1), fontSize = 14.sp, color = Color(0xFFD0D5EE))
+                        Text("через " + mins(Duration.between(now, next.start).toMinutes() + 1), fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Spacer(Modifier.height(14.dp))
                 Text(
@@ -173,7 +201,7 @@ fun TodayScreen(d: Data) {
                     }, fontSize = 28.sp, fontWeight = FontWeight.ExtraBold
                 )
                 if (cur != null) {
-                    Text("каб. ${cur.l.room} · ${hm(cur.start)}–${hm(cur.end)}", fontSize = 14.sp, color = Color(0xFFD0D5EE))
+                    Text("каб. ${cur.l.room} · ${hm(cur.start)}–${hm(cur.end)}", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     val total = Duration.between(cur.start, cur.end).seconds.toFloat()
                     val gone = Duration.between(cur.start, now).seconds.toFloat()
                     Spacer(Modifier.height(12.dp))
@@ -183,27 +211,27 @@ fun TodayScreen(d: Data) {
                     Spacer(Modifier.height(16.dp))
                     Box(Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = .12f)))
                     Spacer(Modifier.height(12.dp))
-                    Text("СЛЕДУЮЩИЙ УРОК", fontSize = 10.sp, letterSpacing = 1.5.sp, color = Color(0xFFB5C4FF), fontWeight = FontWeight.Bold)
+                    Text("СЛЕДУЮЩИЙ УРОК", fontSize = 10.sp, letterSpacing = 1.5.sp, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
                     Text(next.l.name, fontSize = 19.sp, fontWeight = FontWeight.Bold)
                     Text(
                         (if (next.start.toLocalDate() == date) "" else DAYS_FULL[next.start.dayOfWeek.value - 1] + ", ") +
                             "${hm(next.start)} · каб. ${next.l.room}",
-                        fontSize = 13.sp, color = Color(0xFFD0D5EE)
+                        fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
         }
-        if (todaySlots.isNotEmpty()) item { Text("РАСПИСАНИЕ НА СЕГОДНЯ", fontSize = 11.sp, letterSpacing = 1.5.sp, color = Color.Gray, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 6.dp)) }
+        if (todaySlots.isNotEmpty()) item { Text("РАСПИСАНИЕ НА СЕГОДНЯ", fontSize = 11.sp, letterSpacing = 1.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 6.dp)) }
         items(todaySlots) { TimelineRow(it, now) }
         if (tomorrow.isNotEmpty()) item {
             val t = date.plusDays(1)
             Column(Modifier.fillMaxWidth().padding(top = 6.dp).clip(RoundedCornerShape(18.dp)).background(MaterialTheme.colorScheme.surface).padding(14.dp)) {
-                Text("ЗАВТРА · " + DAYS_FULL[t.dayOfWeek.value - 1].uppercase(), fontSize = 10.sp, letterSpacing = 1.5.sp, color = Color.Gray, fontWeight = FontWeight.Bold)
+                Text("ЗАВТРА · " + DAYS_FULL[t.dayOfWeek.value - 1].uppercase(), fontSize = 10.sp, letterSpacing = 1.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Bold)
                 Text("Уроков: ${tomorrow.size} · начало в ${hm(tomorrow.first().start)}", fontSize = 14.sp)
-                Text("Первый: ${tomorrow.first().l.name}, каб. ${tomorrow.first().l.room}", fontSize = 13.sp, color = Color.Gray)
+                Text("Первый: ${tomorrow.first().l.name}, каб. ${tomorrow.first().l.room}", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        item { Text("Версия 3 · фото-распознавание", fontSize = 11.sp, color = Color.DarkGray, modifier = Modifier.padding(vertical = 16.dp)) }
+        item { Text("NEXT LESSON · расписание", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 16.dp)) }
     }
 }
 
@@ -230,7 +258,7 @@ fun EditScreen(d: Data, onChange: (Data) -> Unit) {
         Spacer(Modifier.height(8.dp))
         if (dt != null) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Замена только на эту дату. Основное расписание не меняется.", Modifier.weight(1f), fontSize = 12.sp, color = Color.Gray)
+                Text("Замена только на эту дату. Основное расписание не меняется.", Modifier.weight(1f), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (d.ov.containsKey(dt.toString())) TextButton({ onChange(d.copy(ov = d.ov - dt.toString())) }) { Text("Сбросить") }
             }
         }

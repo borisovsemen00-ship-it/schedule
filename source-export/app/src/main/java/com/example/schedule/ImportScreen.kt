@@ -3,15 +3,16 @@ package com.example.schedule
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -24,101 +25,216 @@ import java.time.ZoneOffset
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ImportScreen(d: Data, onChange: (Data) -> Unit, onDone: () -> Unit) {
+fun ImportScreen(
+    d: Data,
+    onChange: (Data) -> Unit,
+    onDone: () -> Unit,
+    sharedUri: Uri? = null,
+    onSharedUriHandled: () -> Unit = {}
+) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var cls by remember { mutableStateOf("9А") }
-    var status by remember { mutableStateOf("Выбери фото расписания. Лучше чёткий скриншот или фото без бликов.") }
-    var blocks by remember { mutableStateOf<List<List<Lesson>>>(emptyList()) }
-    var days by remember { mutableStateOf<List<Int>>(emptyList()) }
+    var status by remember { mutableStateOf("Выбери фото или отправь его в NEXT LESSON через меню «Поделиться».") }
+    var blocks by remember { mutableStateOf<List<ParsedBlock>>(emptyList()) }
     var replaceMode by remember { mutableStateOf(false) }
     var date by remember { mutableStateOf<LocalDate?>(null) }
     var showPicker by remember { mutableStateOf(false) }
     var rawText by remember { mutableStateOf("") }
     var showRaw by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<Pair<Int, Int>?>(null) }
 
-    val pick = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-        if (uri != null) {
-            status = "Распознаю… может занять до минуты"
-            blocks = emptyList()
-            scope.launch {
-                try {
-                    val (res, raw) = withContext(Dispatchers.Default) {
-                        val bm = Ocr.loadBitmap(ctx, uri)
-                        val ws = Ocr.words(ctx, bm)
-                        Ocr.parse(ws, cls, bm.width) to ws.joinToString(" ") { it.t }
-                    }
-                    blocks = res
-                    rawText = raw
-                    days = res.indices.map { minOf(it + 1, 5) }
-                    status = if (res.isEmpty()) "Не нашёл время уроков (слов: ${raw.split(" ").size}). Сделай фото чётче или обрежь до колонок времени и своего класса."
-                    else "Найдено дней: ${res.size}. Проверь и примени, неточности поправишь в редакторе."
-                } catch (e: Throwable) { status = "Ошибка: ${e.message}" }
+    fun recognize(uri: Uri) {
+        status = "Распознаю… может занять до минуты"
+        blocks = emptyList()
+        scope.launch {
+            try {
+                val (parsed, raw) = withContext(Dispatchers.IO) {
+                    val bm = Ocr.loadBitmap(ctx, uri)
+                    val words = Ocr.words(ctx, bm)
+                    Ocr.parse(words, cls, bm.width) to words.joinToString(" ") { it.t }
+                }
+                rawText = raw
+                blocks = parsed.blocks
+                status = when {
+                    !parsed.foundTimes -> "Не нашёл время уроков. Попробуй более чёткое фото."
+                    !parsed.foundClass -> "Не нашёл точный заголовок класса «$cls». Импорт остановлен, чтобы не захватить соседний класс."
+                    parsed.blocks.isEmpty() -> "Заголовок «$cls» найден, но уроки в его колонке не удалось уверенно прочитать. Проверь фото или внеси расписание вручную."
+                    else -> "Найдено блоков: ${parsed.blocks.size}. Проверь каждый урок и назначь день перед сохранением."
+                }
+            } catch (e: Throwable) {
+                status = "Не удалось прочитать фото: ${e.message ?: "неизвестная ошибка"}"
             }
         }
     }
 
-    LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        item {
-            OutlinedTextField(cls, { cls = it }, label = { Text("Твой класс") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) recognize(uri)
+    }
+    LaunchedEffect(sharedUri) {
+        if (sharedUri != null) {
+            recognize(sharedUri)
+            onSharedUriHandled()
         }
-        item { Button({ pick.launch("image/*") }, Modifier.fillMaxWidth()) { Text("📷 Выбрать фото расписания") } }
-        item { Text(status, fontSize = 13.sp, color = Color.Gray) }
+    }
+
+    LazyColumn(
+        Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            Text("Импорт расписания", style = MaterialTheme.typography.headlineSmall)
+            Text("Сначала распознавание, потом проверка и сохранение.", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+        }
+        item {
+            OutlinedTextField(
+                value = cls, onValueChange = { cls = it }, label = { Text("Класс") },
+                supportingText = { Text("Поддерживаются варианты 9А, 9A, 9 А и 9-А") },
+                singleLine = true, modifier = Modifier.fillMaxWidth()
+            )
+        }
+        item {
+            Button(onClick = { pick.launch("image/*") }, modifier = Modifier.fillMaxWidth()) {
+                Text("Выбрать фото расписания")
+            }
+        }
+        item { Text(status, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         if (rawText.isNotEmpty()) item {
             Column {
-                TextButton({ showRaw = !showRaw }) { Text(if (showRaw) "Скрыть прочитанный текст" else "Показать, что прочитал") }
-                if (showRaw) Text(rawText.take(1500), fontSize = 11.sp, color = Color.Gray)
+                TextButton(onClick = { showRaw = !showRaw }) { Text(if (showRaw) "Скрыть распознанный текст" else "Показать распознанный текст") }
+                if (showRaw) Text(rawText.take(1800), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         if (blocks.isNotEmpty()) {
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(!replaceMode, { replaceMode = false }, label = { Text("В основное") })
-                    FilterChip(replaceMode, { replaceMode = true }, label = { Text("Замена на дату") })
+                    FilterChip(selected = !replaceMode, onClick = { replaceMode = false }, label = { Text("Основное") })
+                    FilterChip(selected = replaceMode, onClick = { replaceMode = true }, label = { Text("Замена на дату") })
                 }
             }
             if (replaceMode) item {
-                OutlinedButton({ showPicker = true }) {
-                    Text(date?.let { "${it.dayOfMonth}.${it.monthValue}" } ?: "Выбрать дату")
+                OutlinedButton(onClick = { showPicker = true }, modifier = Modifier.fillMaxWidth()) {
+                    Text(date?.let { "Дата замены: ${it.dayOfMonth}.${it.monthValue}.${it.year}" } ?: "Выбрать дату замены")
                 }
+                Text("Для замены будет использован первый распознанный блок.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            itemsIndexed(blocks) { i, b ->
-                if (!replaceMode || i == 0) Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(12.dp)) {
-                        if (!replaceMode) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            for (k in 1..5) FilterChip(days.getOrNull(i) == k, {
-                                days = days.toMutableList().also { l -> l[i] = k }
-                            }, label = { Text(DAYS[k - 1]) })
+            itemsIndexed(blocks) { blockIndex, block ->
+                if (!replaceMode || blockIndex == 0) {
+                    Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp)) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Блок ${blockIndex + 1}", style = MaterialTheme.typography.titleMedium)
+                            Text("День недели", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                (1..7).forEach { day ->
+                                    FilterChip(
+                                        selected = block.detectedDay == day,
+                                        onClick = { blocks = blocks.toMutableList().also { it[blockIndex] = block.copy(detectedDay = day) } },
+                                        label = { Text(DAYS[day - 1]) }
+                                    )
+                                }
+                            }
+                            if (block.detectedDay == null) {
+                                Text("День не распознан — выбери его вручную.", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                            } else {
+                                Text("Распознано: ${DAYS_FULL[block.detectedDay - 1]}. Нажми другой день, если нужно исправить.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            HorizontalDivider()
+                            block.lessons.forEachIndexed { lessonIndex, lesson ->
+                                Row(
+                                    Modifier.fillMaxWidth().clickable { editing = blockIndex to lessonIndex }.padding(vertical = 5.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text("${lesson.n}. ${lesson.name}", style = MaterialTheme.typography.bodyLarge)
+                                        Text(if (lesson.room.isBlank()) "Кабинет не распознан" else "Каб. ${lesson.room}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    Text("Изменить", color = MaterialTheme.colorScheme.primary, fontSize = 12.sp)
+                                }
+                            }
                         }
-                        b.forEach { Text("${it.n}. ${it.name} ${it.room}", fontSize = 14.sp) }
                     }
                 }
             }
             item {
-                Button({
-                    if (replaceMode) {
-                        val dt = date
-                        if (dt == null) status = "Сначала выбери дату"
-                        else { onChange(d.copy(ov = d.ov + (dt.toString() to blocks[0]))); onDone() }
-                    } else {
-                        var nb = d.base
-                        blocks.forEachIndexed { i, b -> nb = nb + (days[i] to b) }
-                        onChange(d.copy(base = nb)); onDone()
-                    }
-                }, Modifier.fillMaxWidth()) { Text("Применить") }
+                val missingDays = blocks.any { it.detectedDay == null }
+                val duplicateDays = blocks.mapNotNull { it.detectedDay }.groupingBy { it }.eachCount().filterValues { it > 1 }.keys
+                if (missingDays) Text("Назначь день каждому блоку.", color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(bottom = 6.dp))
+                if (duplicateDays.isNotEmpty() && !replaceMode) Text("Есть несколько блоков на один день: ${duplicateDays.joinToString { DAYS[it - 1] }}. Проверь, прежде чем сохранять.", color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(bottom = 6.dp))
+                Button(
+                    onClick = {
+                        if (blocks.any { it.detectedDay == null }) status = "Сначала назначь день каждому блоку."
+                        else if (replaceMode && date == null) status = "Сначала выбери дату замены."
+                        else if (!replaceMode && duplicateDays.isNotEmpty()) status = "У блоков повторяются дни. Исправь назначение перед сохранением."
+                        else if (replaceMode) {
+                            val day = date!!
+                            onChange(d.copy(ov = d.ov + (day.toString() to blocks.first().lessons)))
+                            onDone()
+                        } else {
+                            val imported = blocks.associate { it.detectedDay!! to it.lessons }
+                            onChange(d.copy(base = d.base + imported))
+                            onDone()
+                        }
+                    }, modifier = Modifier.fillMaxWidth(), enabled = !blocks.any { it.lessons.isEmpty() }
+                ) { Text("Проверить и сохранить") }
             }
         }
     }
+
+    editing?.let { (bi, li) ->
+        val lesson = blocks.getOrNull(bi)?.lessons?.getOrNull(li)
+        if (lesson != null) {
+            var n by remember(lesson) { mutableStateOf(lesson.n.toString()) }
+            var name by remember(lesson) { mutableStateOf(lesson.name) }
+            var room by remember(lesson) { mutableStateOf(lesson.room) }
+            AlertDialog(
+                onDismissRequest = { editing = null },
+                title = { Text("Изменить урок") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(n, { n = it.filter(Char::isDigit).take(2) }, label = { Text("Номер урока") }, singleLine = true)
+                        OutlinedTextField(name, { name = it }, label = { Text("Предмет") }, singleLine = true)
+                        OutlinedTextField(room, { room = it }, label = { Text("Кабинет") }, singleLine = true)
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val num = n.toIntOrNull()
+                        if (num != null && num in 1..11 && name.isNotBlank()) {
+                            blocks = blocks.toMutableList().also { list ->
+                                val b = list[bi]
+                                list[bi] = b.copy(lessons = b.lessons.toMutableList().also { it[li] = Lesson(num, name.trim(), room.trim()) })
+                            }
+                            editing = null
+                        }
+                    }) { Text("Сохранить") }
+                },
+                dismissButton = {
+                    Row {
+                        TextButton(onClick = {
+                            blocks = blocks.toMutableList().also { list ->
+                                val b = list[bi]
+                                val remaining = b.lessons.filterIndexed { index, _ -> index != li }
+                                if (remaining.isEmpty()) list.removeAt(bi) else list[bi] = b.copy(lessons = remaining)
+                            }
+                            editing = null
+                        }) { Text("Удалить") }
+                        TextButton(onClick = { editing = null }) { Text("Отмена") }
+                    }
+                }
+            )
+        }
+    }
+
     if (showPicker) {
-        val st = rememberDatePickerState()
+        val picker = rememberDatePickerState()
         DatePickerDialog(
             onDismissRequest = { showPicker = false },
             confirmButton = {
-                TextButton({
-                    st.selectedDateMillis?.let { date = Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate() }
+                TextButton(onClick = {
+                    picker.selectedDateMillis?.let { date = Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate() }
                     showPicker = false
-                }) { Text("OK") }
+                }) { Text("Готово") }
             }
-        ) { DatePicker(st) }
+        ) { DatePicker(picker) }
     }
 }

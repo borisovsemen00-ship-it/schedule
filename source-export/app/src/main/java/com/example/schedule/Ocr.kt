@@ -11,18 +11,22 @@ import com.googlecode.tesseract.android.TessBaseAPI
 import java.io.File
 
 data class W(val t: String, val r: Rect)
-private class Row(val n: Int, val top: Int, val left: Int, val right: Int)
+data class ParsedBlock(val lessons: List<Lesson>, val detectedDay: Int?)
+data class ParsedSchedule(val blocks: List<ParsedBlock>, val foundClass: Boolean, val foundTimes: Boolean)
+private data class TimeRow(val n: Int, val top: Int, val left: Int, val right: Int)
+private data class Header(val label: String, val rect: Rect)
 
 object Ocr {
     fun loadBitmap(c: Context, u: Uri): Bitmap {
-        var bm = c.contentResolver.openInputStream(u)!!.use { BitmapFactory.decodeStream(it) }
+        var bm = c.contentResolver.openInputStream(u)?.use { BitmapFactory.decodeStream(it) }
+            ?: error("Не удалось открыть изображение")
         val rot = try {
-            c.contentResolver.openInputStream(u)!!.use {
+            c.contentResolver.openInputStream(u)?.use {
                 when (ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, 1)) {
                     6 -> 90f; 3 -> 180f; 8 -> 270f; else -> 0f
                 }
-            }
-        } catch (e: Exception) { 0f }
+            } ?: 0f
+        } catch (_: Exception) { 0f }
         if (rot != 0f) bm = Bitmap.createBitmap(bm, 0, 0, bm.width, bm.height, Matrix().apply { postRotate(rot) }, true)
         val side = maxOf(bm.width, bm.height)
         val k = when { side > 3200 -> 3200f / side; side < 1800 -> 2f; else -> 1f }
@@ -38,8 +42,7 @@ object Ocr {
         try {
             if (!api.init(dir.absolutePath, "rus")) return emptyList()
             api.setPageSegMode(TessBaseAPI.PageSegMode.PSM_SPARSE_TEXT)
-            api.setImage(bm)
-            api.getUTF8Text()
+            api.setImage(bm); api.getUTF8Text()
             val out = ArrayList<W>()
             val ri = api.getResultIterator()
             if (ri != null) {
@@ -56,93 +59,124 @@ object Ocr {
 
     private val TM = Regex("\\d{1,2}[:.;]\\d{2}")
     private val ROOM = Regex("\\d{3}(/\\d{3})?")
-    private val HDR = Regex("^\\d{1,2}[А-ЯЁ]$")
+    private val CLASS = Regex("^\\d{1,2}[А-ЯЁA-Z]$")
+    private val dayNames = listOf(
+        listOf("понедельник", "пн"), listOf("вторник", "вт"), listOf("среда", "ср"),
+        listOf("четверг", "чт"), listOf("пятница", "пт"), listOf("суббота", "сб"), listOf("воскресенье", "вс")
+    )
     private val ABBR = listOf(
         "англ" to "Английский", "геогр" to "География", "литерат" to "Литература", "биолог" to "Биология",
         "геометр" to "Геометрия", "физкульт" to "Физкультура", "обществ" to "Обществознание",
         "матем" to "Математика", "информ" to "Информатика"
     )
 
-    private fun normCls(s: String) = s.uppercase().filter { it.isLetterOrDigit() }.map {
+    private fun norm(s: String) = s.uppercase().filter { it.isLetterOrDigit() }.map {
         when (it) { 'A' -> 'А'; 'B' -> 'В'; 'C' -> 'С'; 'E' -> 'Е'; 'H' -> 'Н'; 'K' -> 'К'; 'M' -> 'М'; 'O' -> 'О'; 'P' -> 'Р'; 'T' -> 'Т'; 'X' -> 'Х'; else -> it }
     }.joinToString("")
+
+    private fun headers(ws: List<W>, imgW: Int): List<Header> {
+        val out = ArrayList<Header>()
+        val used = mutableSetOf<Int>()
+        ws.forEachIndexed { i, w ->
+            if (i in used) return@forEachIndexed
+            val one = norm(w.t)
+            if (CLASS.matches(one)) { out.add(Header(one, Rect(w.r))); return@forEachIndexed }
+            if (!w.t.filter { it.isDigit() }.matches(Regex("\\d{1,2}"))) return@forEachIndexed
+            val digit = w.t.filter { it.isDigit() }
+            val next = ws.withIndex().filter { (j, v) ->
+                j != i && j !in used && v.t.filter { it.isLetter() }.let { norm(it).length == 1 } &&
+                    kotlin.math.abs(v.r.centerY() - w.r.centerY()) <= maxOf(w.r.height(), v.r.height()) &&
+                    v.r.left >= w.r.right - 2 && v.r.left - w.r.right <= imgW * 0.035
+            }.minByOrNull { kotlin.math.abs(it.value.r.centerY() - w.r.centerY()) + kotlin.math.abs(it.value.r.left - w.r.right) }
+            if (next != null) {
+                used.add(next.index)
+                val combined = digit + next.value.t.filter { it.isLetter() }
+                if (CLASS.matches(norm(combined))) out.add(Header(norm(combined), Rect(w.r.left, minOf(w.r.top, next.value.r.top), next.value.r.right, maxOf(w.r.bottom, next.value.r.bottom))))
+            }
+        }
+        return out
+    }
+
+    private fun dayAt(headerBand: List<W>): Int? {
+        val text = headerBand.joinToString(" ") { it.t.lowercase() }
+            .replace("ё", "е").filter { it.isLetter() || it.isWhitespace() }
+        val padded = " $text "
+        return dayNames.indexOfFirst { names -> names.any { name -> padded.contains(" $name ") } }
+            .takeIf { it >= 0 }?.plus(1)
+    }
 
     private fun cell(n: Int, text: String): Lesson? {
         val t = text.trim()
         if (t.isBlank() || t.startsWith("ПУ", true)) return null
         val rooms = ROOM.findAll(t).map { it.value }.toList()
-        var name = ROOM.replace(t, "").replace(Regex("[^А-Яа-яЁёA-Za-z\\s.\\-—]"), " ")
-            .replace(Regex("\\s+"), " ").trim()
+        var name = ROOM.replace(t, "").replace(Regex("[^А-Яа-яЁёA-Za-z\\s.\\-—]"), " ").replace(Regex("\\s+"), " ").trim()
         if (name.length < 2) return null
-        val l = name.lowercase()
-        for ((k, v) in ABBR) if (l.startsWith(k) && name.length < v.length) { name = v; break }
-        name = name.replaceFirstChar { it.uppercase() }
-        return Lesson(n, name, rooms.joinToString("/"))
+        val low = name.lowercase()
+        for ((key, value) in ABBR) if (low.startsWith(key) && name.length < value.length) { name = value; break }
+        return Lesson(n, name.replaceFirstChar { it.uppercase() }, rooms.joinToString("/"))
     }
 
-    /** Возвращает блоки (дни) уроков для класса cls. */
-    fun parse(ws: List<W>, cls: String, imgW: Int): List<List<Lesson>> {
+    /** A block is returned only when an explicit target-class header bounds its lesson column. */
+    fun parse(ws: List<W>, cls: String, imgW: Int): ParsedSchedule {
         val byStart = BELLS.entries.associate { hmt(it.value.first) to it.key }
-        val rows = ArrayList<Row>()
-        for (w in ws) {
-            val m = TM.find(w.t) ?: continue
-            if (m.range.first != 0) continue
-            val n = byStart[m.value.replace(Regex("[.;]"), ":")] ?: continue
-            rows.add(Row(n, w.r.top, w.r.left, w.r.right))
+        val rows = ws.mapNotNull { w ->
+            val m = TM.find(w.t) ?: return@mapNotNull null
+            if (m.range.first != 0) return@mapNotNull null
+            val n = byStart[m.value.replace(Regex("[.;]"), ":")] ?: return@mapNotNull null
+            TimeRow(n, w.r.top, w.r.left, w.r.right)
         }
-        if (rows.isEmpty()) return emptyList()
-        val clusters = ArrayList<MutableList<Row>>()
-        for (r in rows.sortedBy { it.left }) {
-            if (clusters.isEmpty() || r.left - clusters.last().minOf { it.left } > imgW * 0.08) clusters.add(mutableListOf(r))
-            else clusters.last().add(r)
+        if (rows.isEmpty()) return ParsedSchedule(emptyList(), false, false)
+        val want = norm(cls)
+        val hdrs = headers(ws, imgW)
+        val targetHdrs = hdrs.filter { it.label == want }
+        if (targetHdrs.isEmpty()) return ParsedSchedule(emptyList(), false, true)
+        val groups = mutableListOf<MutableList<TimeRow>>()
+        rows.sortedBy { it.left }.forEach { row ->
+            val group = groups.lastOrNull()
+            val center = group?.map { it.left }?.average()
+            if (group == null || center == null || kotlin.math.abs(row.left - center) > imgW * 0.025) groups.add(mutableListOf(row))
+            else group.add(row)
         }
-        val want = normCls(cls)
-        val result = ArrayList<List<Lesson>>()
-        clusters.forEachIndexed { ci, cl ->
-            val xMin = cl.minOf { it.left }
-            val xMax = if (ci + 1 < clusters.size) clusters[ci + 1].minOf { it.left } else imgW
-            val timeRight = ws.filter { TM.containsMatchIn(it.t) && it.r.left >= xMin - 5 && it.r.left < xMin + imgW * 0.2 }
-                .maxOfOrNull { it.r.right } ?: cl.maxOf { it.right }
-            val hdrs = ws.filter { it.r.left >= xMin - 5 && it.r.left < xMax && HDR.matches(normCls(it.t)) }
-            val mine = hdrs.filter { normCls(it.t) == want }
-            val blocks = ArrayList<MutableList<Row>>()
-            for (r in cl.sortedBy { it.top }) {
-                if (blocks.isEmpty() || r.n <= blocks.last().last().n) blocks.add(mutableListOf(r)) else blocks.last().add(r)
+        val result = mutableListOf<ParsedBlock>()
+        val claimedHeaders = mutableSetOf<Header>()
+        groups.forEach { group ->
+            val sorted = group.sortedBy { it.top }
+            val runs = mutableListOf<MutableList<TimeRow>>()
+            sorted.forEach { row ->
+                val run = runs.lastOrNull()
+                if (run == null || row.n <= run.last().n) runs.add(mutableListOf(row)) else run.add(row)
             }
-            for (b in blocks) {
-                val h = mine.filter { it.r.top < b.first().top + 15 }.maxByOrNull { it.r.top } ?: mine.firstOrNull()
-                var colL = timeRight + 4
-                var colR = xMax
-                if (h != null) {
-                    val c = h.r.centerX()
-                    val cs = hdrs.filter { Math.abs(it.r.top - h.r.top) < h.r.height() }.map { it.r.centerX() }.sorted()
-                    val i = cs.indexOf(c)
-                    val half = imgW * 0.06
-                    colL = if (i > 0) (cs[i - 1] + c) / 2 else if (cs.size > 1) c - (cs[1] - c) / 2 else (c - half).toInt()
-                    colR = if (i >= 0 && i + 1 < cs.size) (cs[i + 1] + c) / 2 else if (cs.size > 1) c + (c - cs[cs.size - 2]) / 2 else (c + half).toInt()
-                }
-                val lessons = ArrayList<Lesson>()
-                b.forEachIndexed { i, row ->
+            runs.forEach { run ->
+                val first = run.first()
+                val nearby = targetHdrs.filter { it !in claimedHeaders && it.rect.bottom <= first.top + 30 && first.top - it.rect.bottom <= 500 }
+                val target = nearby.maxByOrNull { it.rect.bottom } ?: return@forEach
+                claimedHeaders.add(target)
+                val band = hdrs.filter { kotlin.math.abs(it.rect.centerY() - target.rect.centerY()) <= maxOf(12, target.rect.height()) }
+                val peers = band.sortedBy { it.rect.centerX() }
+                val index = peers.indexOfFirst { it.label == want && it.rect == target.rect }
+                val cx = target.rect.centerX()
+                val left = if (index > 0) (peers[index - 1].rect.centerX() + cx) / 2 else cx - imgW * 0.06
+                val right = if (index >= 0 && index + 1 < peers.size) (cx + peers[index + 1].rect.centerX()) / 2 else cx + imgW * 0.06
+                val timeRight = run.maxOf { it.right }
+                val colL = maxOf(left, timeRight + 3)
+                val lessons = mutableListOf<Lesson>()
+                run.forEachIndexed { i, row ->
                     val top = row.top - 4
-                    val bot = if (i + 1 < b.size) b[i + 1].top - 4 else row.top + (if (b.size > 1) (b[1].top - b[0].top) else 80)
-                    val cw = ws.filter {
-                        val cy = it.r.centerY(); val cx = it.r.centerX()
-                        cy in top until bot && cx in colL..colR && !TM.containsMatchIn(it.t) && !HDR.matches(normCls(it.t))
+                    val bottom = if (i + 1 < run.size) run[i + 1].top - 4 else row.top + (run.getOrNull(1)?.let { it.top - row.top } ?: 80)
+                    val words = ws.filter { w ->
+                        val cxWord = w.r.centerX(); val cyWord = w.r.centerY()
+                        cyWord in top until bottom && cxWord in colL.toInt()..right.toInt() &&
+                            !TM.containsMatchIn(w.t) && !CLASS.matches(norm(w.t)) && norm(w.t).filter(Char::isDigit).length < 2
                     }.sortedBy { it.r.top }
-                    val sb = StringBuilder(); var lastTop = -9999
-                    val line = ArrayList<W>()
-                    fun flush() { sb.append(line.sortedBy { it.r.left }.joinToString(" ") { it.t }).append(' '); line.clear() }
-                    for (w in cw) {
-                        if (line.isNotEmpty() && w.r.top - lastTop > w.r.height() * 0.6) flush()
-                        if (line.isEmpty()) lastTop = w.r.top
-                        line.add(w)
-                    }
-                    if (line.isNotEmpty()) flush()
-                    cell(row.n, sb.toString())?.let { lessons.add(it) }
+                    val text = words.joinToString(" ") { it.t }
+                    cell(row.n, text)?.let(lessons::add)
                 }
-                if (lessons.isNotEmpty()) result.add(lessons)
+                if (lessons.isNotEmpty()) {
+                    val bandWords = ws.filter { kotlin.math.abs(it.r.centerY() - target.rect.centerY()) <= maxOf(16, target.rect.height() * 2) }
+                    result.add(ParsedBlock(lessons, dayAt(bandWords)))
+                }
             }
         }
-        return result
+        return ParsedSchedule(result, true, true)
     }
 }
