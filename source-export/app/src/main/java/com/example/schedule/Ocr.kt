@@ -155,10 +155,10 @@ object Ocr {
                 val peers = band.sortedBy { it.rect.centerX() }
                 val index = peers.indexOfFirst { it.label == want && it.rect == target.rect }
                 val cx = target.rect.centerX()
-                val left = if (index > 0) (peers[index - 1].rect.centerX() + cx) / 2 else cx - imgW * 0.06
-                val right = if (index >= 0 && index + 1 < peers.size) (cx + peers[index + 1].rect.centerX()) / 2 else cx + imgW * 0.06
+                val left: Double = if (index > 0) (peers[index - 1].rect.centerX() + cx) / 2.0 else cx - imgW * 0.06
+                val right: Double = if (index >= 0 && index + 1 < peers.size) (cx + peers[index + 1].rect.centerX()) / 2.0 else cx + imgW * 0.06
                 val timeRight = run.maxOf { it.right }
-                val colL = maxOf(left, timeRight + 3)
+                val colL = maxOf(left, timeRight + 3.0)
                 val lessons = mutableListOf<Lesson>()
                 run.forEachIndexed { i, row ->
                     val top = row.top - 4
