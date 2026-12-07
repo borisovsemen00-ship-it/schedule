@@ -34,7 +34,7 @@ data class ParsedSchedule(
 )
 private data class TimeRow(val n: Int, val top: Int, val left: Int, val right: Int)
 private data class Header(val label: String, val rect: Rect, val confidence: Int)
-private data class Candidate(val result: ParsedSchedule, val raw: String, val score: Int)
+private data class Candidate(val result: ParsedSchedule, val raw: String, val words: List<W>, val score: Int)
 
 object Ocr {
     fun loadBitmap(c: Context, u: Uri): Bitmap {
@@ -106,12 +106,48 @@ object Ocr {
                     val score = (if (parsed.foundClass) 50_000 else 0) +
                         (if (parsed.foundTimes) 5_000 else 0) +
                         parsed.blocks.size * 1_000 + parsed.blocks.sumOf { it.lessons.size } * 100 + mean + words.size
-                    if (best?.let { score > it.score } != false) best = Candidate(parsed, raw, score)
+                    if (best?.let { score > it.score } != false) best = Candidate(parsed, raw, words, score)
                 } finally {
                     if (image !== bitmap) image.recycle()
                 }
             }
-            return best?.let { it.result.copy(rawText = it.raw) } ?: ParsedSchedule(emptyList(), false, false)
+            val selected = best ?: return ParsedSchedule(emptyList(), false, false)
+            var result = selected.result
+            var raw = selected.raw
+            val recognizedWords = selected.words.toMutableList()
+            if (result.foundTimes && (!result.foundClass || result.blocks.isEmpty())) {
+                val (headerWords, headerText) = recoverClassHeaders(api, bitmap, selected.words)
+                if (headerWords.isNotEmpty()) {
+                    headerWords.forEach { extra ->
+                        val duplicate = recognizedWords.any { original ->
+                            norm(original.t) == norm(extra.t) && abs(original.r.centerX() - extra.r.centerX()) < maxOf(8, extra.r.width()) &&
+                                abs(original.r.centerY() - extra.r.centerY()) < maxOf(8, extra.r.height())
+                        }
+                        if (!duplicate) recognizedWords.add(extra)
+                    }
+                    val recovered = parse(recognizedWords, cls, bitmap.width)
+                        .copy(meanConfidence = selected.result.meanConfidence, strategy = selected.result.strategy)
+                    if (recovered.foundClass && recovered.blocks.isNotEmpty()) result = recovered
+                    if (headerText.isNotBlank()) raw = "$raw\n$headerText"
+                }
+            }
+            if (result.blocks.any { it.detectedDay == null }) {
+                val (dayWords, dayText) = recoverVerticalDays(api, bitmap, recognizedWords)
+                dayWords.forEach { extra ->
+                    val duplicate = recognizedWords.any { original ->
+                        norm(original.t) == norm(extra.t) && abs(original.r.centerX() - extra.r.centerX()) < maxOf(8, extra.r.width()) &&
+                            abs(original.r.centerY() - extra.r.centerY()) < maxOf(8, extra.r.height())
+                    }
+                    if (!duplicate) recognizedWords.add(extra)
+                }
+                if (dayWords.isNotEmpty()) {
+                    val withDays = parse(recognizedWords, cls, bitmap.width)
+                        .copy(meanConfidence = selected.result.meanConfidence, strategy = selected.result.strategy)
+                    if (withDays.foundClass && withDays.blocks.isNotEmpty()) result = withDays
+                    if (dayText.isNotBlank()) raw = "$raw\n$dayText"
+                }
+            }
+            return result.copy(rawText = raw)
         } finally {
             api.recycle()
         }
@@ -150,6 +186,240 @@ object Ocr {
             }
         } while (iterator.next(TessBaseAPI.PageIteratorLevel.RIL_WORD))
         return out
+    }
+
+    /** Finds the table's class row from its grid, then reads each class cell separately. */
+    private fun readClassHeaderCells(api: TessBaseAPI, source: Bitmap, firstTimeTop: Int): Pair<List<W>, String> {
+        val searchTop = (firstTimeTop - maxOf(220, (source.width * 0.2).roundToInt())).coerceAtLeast(0)
+        val searchBottom = (firstTimeTop + 24).coerceAtMost(source.height)
+        if (searchBottom - searchTop < 24) return emptyList<W>() to ""
+
+        val searchHeight = searchBottom - searchTop
+        val pixels = IntArray(source.width * searchHeight)
+        source.getPixels(pixels, 0, source.width, 0, searchTop, source.width, searchHeight)
+        val horizontal = mutableListOf<Int>()
+        for (y in 0 until searchHeight) {
+            var dark = 0
+            val row = y * source.width
+            for (x in 0 until source.width) {
+                val color = pixels[row + x]
+                if (((color shr 16) and 0xFF) + ((color shr 8) and 0xFF) + (color and 0xFF) < 330) dark++
+            }
+            if (dark >= source.width * 0.48) horizontal.add(searchTop + y)
+        }
+        val horizontalRules = horizontal.groupRuns(2)
+        val candidates = horizontalRules.zipWithNext { upper, lower ->
+            (upper + 2) to (lower - 2)
+        }.filter { (top, bottom) ->
+            top >= searchTop && bottom < firstTimeTop && bottom - top in 12..100
+        }.takeLast(4).asReversed()
+        if (candidates.isEmpty()) return emptyList<W>() to ""
+
+        val found = mutableListOf<W>()
+        val raw = mutableListOf<String>()
+        for ((bandTop, bandBottom) in candidates) {
+            val bandHeight = bandBottom - bandTop
+            val bandPixels = IntArray(source.width * bandHeight)
+            source.getPixels(bandPixels, 0, source.width, 0, bandTop, source.width, bandHeight)
+            val vertical = mutableListOf<Int>()
+            for (x in 0 until source.width) {
+                var dark = 0
+                for (y in 0 until bandHeight) {
+                    val color = bandPixels[y * source.width + x]
+                    if (((color shr 16) and 0xFF) + ((color shr 8) and 0xFF) + (color and 0xFF) < 330) dark++
+                }
+                if (dark >= bandHeight * 0.55) vertical.add(x)
+            }
+            val borders = vertical.groupRuns(2)
+            if (borders.size < 3) continue
+
+            val bandWords = mutableListOf<W>()
+            for (index in 0 until borders.lastIndex) {
+                val left = borders[index] + 3
+                val right = borders[index + 1] - 3
+                if (right - left < 28) continue
+                val cell = Bitmap.createBitmap(source, left, bandTop, right - left, bandHeight)
+                val scale = (84f / cell.height).coerceIn(1.4f, 3f)
+                val enlarged = Bitmap.createScaledBitmap(cell, (cell.width * scale).roundToInt(), (cell.height * scale).roundToInt(), true)
+                try {
+                    api.setPageSegMode(TessBaseAPI.PageSegMode.PSM_SINGLE_WORD)
+                    api.setImage(enlarged)
+                    raw.add(api.getUTF8Text().orEmpty())
+                    readWords(api).forEach { local ->
+                        val token = norm(local.t)
+                        val classLike = CLASS.matches(token) || token.matches(Regex("\\d{1,2}")) || token.length == 1 && token.first().isLetter()
+                        if (classLike) {
+                            val mapped = Rect(
+                                left + (local.r.left / scale).roundToInt(), bandTop + (local.r.top / scale).roundToInt(),
+                                left + (local.r.right / scale).roundToInt(), bandTop + (local.r.bottom / scale).roundToInt()
+                            )
+                            bandWords.add(local.copy(r = mapped))
+                        }
+                    }
+                } finally {
+                    enlarged.recycle()
+                    cell.recycle()
+                }
+            }
+            found.addAll(bandWords)
+            if (bandWords.count { CLASS.matches(norm(it.t)) } >= 2) break
+        }
+        return found to raw.filter { it.isNotBlank() }.joinToString("\n")
+    }
+
+    private fun List<Int>.groupRuns(maxGap: Int): List<Int> {
+        if (isEmpty()) return emptyList()
+        val groups = mutableListOf<MutableList<Int>>()
+        forEach { value ->
+            val last = groups.lastOrNull()
+            if (last == null || value - last.last() > maxGap) groups.add(mutableListOf(value)) else last.add(value)
+        }
+        return groups.map { it[it.size / 2] }
+    }
+
+    /** Reads rotated weekday labels from the narrow table column beside the lesson times. */
+    private fun recoverVerticalDays(api: TessBaseAPI, source: Bitmap, words: List<W>): Pair<List<W>, String> {
+        val byStart = BELLS.entries.associate { hmt(it.value.first) to it.key }
+        val rows = words.mapNotNull { word ->
+            val n = parseBell(word.t, byStart) ?: return@mapNotNull null
+            TimeRow(n, word.r.top, word.r.left, word.r.right)
+        }
+        val columns = mutableListOf<MutableList<TimeRow>>()
+        rows.sortedBy { it.left }.forEach { row ->
+            val column = columns.lastOrNull()
+            val center = column?.map { it.left }?.average()
+            if (column == null || center == null || abs(row.left - center) > source.width * 0.025) columns.add(mutableListOf(row))
+            else column.add(row)
+        }
+
+        val found = mutableListOf<W>()
+        val raw = mutableListOf<String>()
+        columns.forEach { column ->
+            val ordered = column.sortedBy { it.top }
+            val blocks = mutableListOf<MutableList<TimeRow>>()
+            ordered.forEach { row ->
+                val block = blocks.lastOrNull()
+                if (block == null || row.n <= block.last().n) blocks.add(mutableListOf(row)) else block.add(row)
+            }
+            blocks.forEach blockLoop@{ block ->
+                val timeLeft = block.minOf { it.left }
+                val top = (block.first().top - 12).coerceAtLeast(0)
+                val last = block.last()
+                val lastGap = block.getOrNull(block.lastIndex - 1)?.let { last.top - it.top } ?: 90
+                val bottom = (last.top + maxOf(48, lastGap)).coerceAtMost(source.height)
+                if (bottom - top < 32) return@blockLoop
+
+                val scanLeft = (timeLeft - (source.width * 0.18).roundToInt()).coerceAtLeast(0)
+                val scanRight = timeLeft.coerceAtMost(source.width)
+                val scanWidth = scanRight - scanLeft
+                val scanHeight = bottom - top
+                if (scanWidth < 30) return@blockLoop
+                val pixels = IntArray(scanWidth * scanHeight)
+                source.getPixels(pixels, 0, scanWidth, scanLeft, top, scanWidth, scanHeight)
+                val vertical = mutableListOf<Int>()
+                for (x in 0 until scanWidth) {
+                    var dark = 0
+                    for (y in 0 until scanHeight) {
+                        val color = pixels[y * scanWidth + x]
+                        if (((color shr 16) and 0xFF) + ((color shr 8) and 0xFF) + (color and 0xFF) < 330) dark++
+                    }
+                    if (dark >= scanHeight * 0.52) vertical.add(scanLeft + x)
+                }
+                val borders = vertical.groupRuns(2).filter { it < timeLeft - 2 }
+                if (borders.size < 3) return@blockLoop
+                val dayLeft = borders[borders.lastIndex - 2] + 3
+                val dayRight = borders[borders.lastIndex - 1] - 3
+                if (dayRight - dayLeft < 24) return@blockLoop
+
+                val strip = Bitmap.createBitmap(source, dayLeft, top, dayRight - dayLeft, scanHeight)
+                try {
+                    for (rotation in listOf(90f, 270f)) {
+                        val rotated = Bitmap.createBitmap(strip, 0, 0, strip.width, strip.height, Matrix().apply { postRotate(rotation) }, true)
+                        try {
+                            api.setPageSegMode(TessBaseAPI.PageSegMode.PSM_SINGLE_LINE)
+                            api.setImage(rotated)
+                            raw.add(api.getUTF8Text().orEmpty())
+                            readWords(api).forEach { local ->
+                                if (dayNumber(local.t) != null) {
+                                    val mapped = if (rotation == 90f) {
+                                        Rect(
+                                            dayLeft + local.r.top, top + strip.height - local.r.right,
+                                            dayLeft + local.r.bottom, top + strip.height - local.r.left
+                                        )
+                                    } else {
+                                        Rect(
+                                            dayLeft + strip.width - local.r.bottom, top + local.r.left,
+                                            dayLeft + strip.width - local.r.top, top + local.r.right
+                                        )
+                                    }
+                                    found.add(local.copy(r = mapped))
+                                }
+                            }
+                        } finally { rotated.recycle() }
+                    }
+                } finally { strip.recycle() }
+            }
+        }
+        return found to raw.filter { it.isNotBlank() }.joinToString("\n")
+    }
+
+    /** Re-reads only the class-heading strip when the full-page pass misses short labels like 9A. */
+    private fun recoverClassHeaders(api: TessBaseAPI, source: Bitmap, words: List<W>): Pair<List<W>, String> {
+        val byStart = BELLS.entries.associate { hmt(it.value.first) to it.key }
+        val rows = words.mapNotNull { word ->
+            val n = parseBell(word.t, byStart) ?: return@mapNotNull null
+            TimeRow(n, word.r.top, word.r.left, word.r.right)
+        }
+        if (rows.isEmpty()) return emptyList<W>() to ""
+        val columns = mutableListOf<MutableList<TimeRow>>()
+        rows.sortedBy { it.left }.forEach { row ->
+            val column = columns.lastOrNull()
+            val center = column?.map { it.left }?.average()
+            if (column == null || center == null || abs(row.left - center) > source.width * 0.025) columns.add(mutableListOf(row))
+            else column.add(row)
+        }
+
+        val recovered = mutableListOf<W>()
+        val rawParts = mutableListOf<String>()
+        val whitelist = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZАБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ"
+        api.setVariable(TessBaseAPI.VAR_CHAR_WHITELIST, whitelist)
+        columns.forEachIndexed { columnIndex, column ->
+            val nextColumnLeft = columns.getOrNull(columnIndex + 1)?.minOf { it.left } ?: source.width
+            val ordered = column.sortedBy { it.top }
+            val runStarts = ordered.filterIndexed { index, row -> index == 0 || row.n <= ordered[index - 1].n }
+            runStarts.forEach cropLoop@{ first ->
+                val (cellWords, cellText) = readClassHeaderCells(api, source, first.top)
+                if (cellText.isNotBlank()) rawParts.add(cellText)
+                cellWords.forEach { word ->
+                    if (recovered.none { norm(it.t) == norm(word.t) && abs(it.r.centerX() - word.r.centerX()) < maxOf(8, word.r.width()) && abs(it.r.centerY() - word.r.centerY()) < maxOf(8, word.r.height()) }) {
+                        recovered.add(word)
+                    }
+                }
+                val cropLeft = column.minOf { it.left }.coerceAtLeast(0)
+                val cropRight = nextColumnLeft.coerceAtMost(source.width)
+                val cropHeight = maxOf(120, (source.width * 0.065).roundToInt())
+                val cropTop = (first.top - cropHeight).coerceAtLeast(0)
+                val cropBottom = (first.top + 10).coerceAtMost(source.height)
+                if (cropRight - cropLeft < 20 || cropBottom - cropTop < 20) return@cropLoop
+                val crop = Bitmap.createBitmap(source, cropLeft, cropTop, cropRight - cropLeft, cropBottom - cropTop)
+                try {
+                    for (mode in listOf(TessBaseAPI.PageSegMode.PSM_SINGLE_LINE, TessBaseAPI.PageSegMode.PSM_SPARSE_TEXT)) {
+                        api.setPageSegMode(mode)
+                        api.setImage(crop)
+                        rawParts.add(api.getUTF8Text().orEmpty())
+                        readWords(api).forEach { local ->
+                            val rect = Rect(local.r).apply { offset(cropLeft, cropTop) }
+                            val duplicate = recovered.any { existing ->
+                                norm(existing.t) == norm(local.t) && abs(existing.r.centerX() - rect.centerX()) < maxOf(8, rect.width()) &&
+                                    abs(existing.r.centerY() - rect.centerY()) < maxOf(8, rect.height())
+                            }
+                            if (!duplicate) recovered.add(local.copy(r = rect))
+                        }
+                    }
+                } finally { crop.recycle() }
+            }
+        }
+        return recovered to rawParts.filter { it.isNotBlank() }.joinToString("\n")
     }
 
     private val TIME_TOKEN = Regex("^\\s*(\\d{1,2})\\s*[:;.,]\\s*([0-5OО][0-9OО])\\s*$", RegexOption.IGNORE_CASE)
@@ -209,7 +479,7 @@ object Ocr {
     }
 
     private fun dayAt(words: List<W>, blockTop: Int, blockBottom: Int, timeColumnLeft: Int, imageWidth: Int): Int? {
-        val marginLeft = timeColumnLeft - (imageWidth * 0.1).toInt()
+        val marginLeft = timeColumnLeft - (imageWidth * 0.18).toInt()
         val labels = words.filter { word ->
             word.r.centerX() in marginLeft until timeColumnLeft && word.r.centerY() in blockTop..blockBottom
         }.mapNotNull { dayNumber(it.t) }.distinct()

@@ -3,6 +3,8 @@ package com.example.schedule
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -13,7 +15,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -45,10 +50,12 @@ fun ImportScreen(
     var ocrConfidence by remember { mutableStateOf(0) }
     var ocrStrategy by remember { mutableStateOf("") }
     var editing by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var isWorking by remember { mutableStateOf(false) }
 
     fun recognize(uri: Uri) {
         status = "Улучшаю фото и проверяю несколько вариантов распознавания…"
         blocks = emptyList()
+        isWorking = true
         scope.launch {
             try {
                 val parsed = withContext(Dispatchers.IO) {
@@ -67,6 +74,8 @@ fun ImportScreen(
                 }
             } catch (e: Throwable) {
                 status = "Не удалось прочитать фото: ${e.message ?: "неизвестная ошибка"}"
+            } finally {
+                isWorking = false
             }
         }
     }
@@ -86,9 +95,17 @@ fun ImportScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
-            Text("Импорт расписания", style = MaterialTheme.typography.headlineSmall)
-            Text("Сначала распознавание, потом проверка и сохранение.", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
-            Text("Для фото: снимай сверху без бликов; в кадре должны быть заголовки классов, время и уроки.", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
+                    .background(Brush.linearGradient(listOf(Color(0xFF422536), MaterialTheme.colorScheme.surface)))
+                    .border(1.dp, Color.White.copy(alpha = .07f), RoundedCornerShape(24.dp))
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                Text("УМНЫЙ ИМПОРТ", fontSize = 10.sp, letterSpacing = 1.8.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                Text("Импорт расписания", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                Text("Распознавание найдёт таблицу, класс и уроки. Перед сохранением ты сможешь всё проверить.", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+            }
         }
         item {
             OutlinedTextField(
@@ -98,20 +115,35 @@ fun ImportScreen(
             )
         }
         item {
-            Button(onClick = { pick.launch("image/*") }, modifier = Modifier.fillMaxWidth()) {
-                Text("Выбрать фото расписания")
+            Button(
+                onClick = { pick.launch("image/*") }, modifier = Modifier.fillMaxWidth().height(54.dp),
+                enabled = !isWorking, shape = RoundedCornerShape(18.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary)
+            ) {
+                Text(if (isWorking) "Распознаю расписание…" else "Выбрать фото расписания", fontWeight = FontWeight.Bold)
+            }
+        }
+        if (isWorking) item {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                Text("Проверяю заголовки классов и строки уроков", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         item {
-            Text(
-                status, fontSize = 13.sp,
-                color = if (status.startsWith("Не") || status.startsWith("Ошибка")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            val isError = status.startsWith("Не") || status.startsWith("Ошибка")
+            Card(
+                Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = if (isError) MaterialTheme.colorScheme.error.copy(alpha = .10f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .7f))
+            ) {
+                Text(status, Modifier.padding(14.dp), fontSize = 13.sp,
+                    color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
         if (ocrStrategy.isNotEmpty()) item {
-            Card(shape = RoundedCornerShape(14.dp)) {
-                Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text("Режим: $ocrStrategy", fontSize = 12.sp)
+            Card(shape = RoundedCornerShape(18.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("КАЧЕСТВО РАСПОЗНАВАНИЯ", fontSize = 10.sp, letterSpacing = 1.2.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                    Text(ocrStrategy, fontSize = 13.sp)
                     Text("Средняя оценка Tesseract: $ocrConfidence из 100", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (ocrConfidence < 50) Text("Распознавание неуверенное. Проверь каждый урок, особенно строки с пометкой.", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
                 }
