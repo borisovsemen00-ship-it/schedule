@@ -116,7 +116,7 @@ object Ocr {
             var raw = selected.raw
             val recognizedWords = selected.words.toMutableList()
             if (result.foundTimes && (!result.foundClass || result.blocks.isEmpty())) {
-                val (headerWords, headerText) = recoverClassHeaders(api, bitmap, selected.words)
+                val (headerWords, headerText) = recoverClassHeaders(api, bitmap, selected.words, cls)
                 if (headerWords.isNotEmpty()) {
                     headerWords.forEach { extra ->
                         val duplicate = recognizedWords.any { original ->
@@ -189,7 +189,7 @@ object Ocr {
     }
 
     /** Finds the table's class row from its grid, then reads each class cell separately. */
-    private fun readClassHeaderCells(api: TessBaseAPI, source: Bitmap, firstTimeTop: Int): Pair<List<W>, String> {
+    private fun readClassHeaderCells(api: TessBaseAPI, source: Bitmap, firstTimeTop: Int, targetClass: String): Pair<List<W>, String> {
         val searchTop = (firstTimeTop - maxOf(220, (source.width * 0.2).roundToInt())).coerceAtLeast(0)
         val searchBottom = (firstTimeTop + 24).coerceAtMost(source.height)
         if (searchBottom - searchTop < 24) return emptyList<W>() to ""
@@ -217,6 +217,7 @@ object Ocr {
 
         val found = mutableListOf<W>()
         val raw = mutableListOf<String>()
+        val target = norm(targetClass)
         for ((bandTop, bandBottom) in candidates) {
             val bandHeight = bandBottom - bandTop
             val bandPixels = IntArray(source.width * bandHeight)
@@ -242,18 +243,30 @@ object Ocr {
                 val scale = (84f / cell.height).coerceIn(1.4f, 3f)
                 val enlarged = Bitmap.createScaledBitmap(cell, (cell.width * scale).roundToInt(), (cell.height * scale).roundToInt(), true)
                 try {
-                    api.setPageSegMode(TessBaseAPI.PageSegMode.PSM_SINGLE_WORD)
-                    api.setImage(enlarged)
-                    raw.add(api.getUTF8Text().orEmpty())
-                    readWords(api).forEach { local ->
-                        val token = norm(local.t)
-                        val classLike = CLASS.matches(token) || token.matches(Regex("\\d{1,2}")) || token.length == 1 && token.first().isLetter()
-                        if (classLike) {
-                            val mapped = Rect(
-                                left + (local.r.left / scale).roundToInt(), bandTop + (local.r.top / scale).roundToInt(),
-                                left + (local.r.right / scale).roundToInt(), bandTop + (local.r.bottom / scale).roundToInt()
-                            )
-                            bandWords.add(local.copy(r = mapped))
+                    for (mode in listOf(TessBaseAPI.PageSegMode.PSM_SINGLE_WORD, TessBaseAPI.PageSegMode.PSM_SINGLE_LINE, TessBaseAPI.PageSegMode.PSM_SPARSE_TEXT)) {
+                        api.setPageSegMode(mode)
+                        api.setImage(enlarged)
+                        val recognizedText = api.getUTF8Text().orEmpty()
+                        raw.add(recognizedText)
+                        val cellWords = readWords(api)
+                        cellWords.forEach { local ->
+                            val token = norm(local.t)
+                            val classLike = CLASS.matches(token) || token.matches(Regex("\\d{1,2}")) || token.length == 1 && token.first().isLetter()
+                            if (classLike) {
+                                val mapped = Rect(
+                                    left + (local.r.left / scale).roundToInt(), bandTop + (local.r.top / scale).roundToInt(),
+                                    left + (local.r.right / scale).roundToInt(), bandTop + (local.r.bottom / scale).roundToInt()
+                                )
+                                val duplicate = bandWords.any { existing ->
+                                    norm(existing.t) == token && abs(existing.r.centerX() - mapped.centerX()) < maxOf(8, mapped.width()) &&
+                                        abs(existing.r.centerY() - mapped.centerY()) < maxOf(8, mapped.height())
+                                }
+                                if (!duplicate) bandWords.add(local.copy(r = mapped))
+                            }
+                        }
+                        if (norm(recognizedText) == target && bandWords.none { norm(it.t) == target }) {
+                            val confidence = maxOf(60, cellWords.maxOfOrNull { it.confidence } ?: 0)
+                            bandWords.add(W(target, Rect(left, bandTop, right, bandBottom), confidence))
                         }
                     }
                 } finally {
@@ -364,7 +377,7 @@ object Ocr {
     }
 
     /** Re-reads only the class-heading strip when the full-page pass misses short labels like 9A. */
-    private fun recoverClassHeaders(api: TessBaseAPI, source: Bitmap, words: List<W>): Pair<List<W>, String> {
+    private fun recoverClassHeaders(api: TessBaseAPI, source: Bitmap, words: List<W>, targetClass: String): Pair<List<W>, String> {
         val byStart = BELLS.entries.associate { hmt(it.value.first) to it.key }
         val rows = words.mapNotNull { word ->
             val n = parseBell(word.t, byStart) ?: return@mapNotNull null
@@ -388,7 +401,7 @@ object Ocr {
             val ordered = column.sortedBy { it.top }
             val runStarts = ordered.filterIndexed { index, row -> index == 0 || row.n <= ordered[index - 1].n }
             runStarts.forEach cropLoop@{ first ->
-                val (cellWords, cellText) = readClassHeaderCells(api, source, first.top)
+                val (cellWords, cellText) = readClassHeaderCells(api, source, first.top, targetClass)
                 if (cellText.isNotBlank()) rawParts.add(cellText)
                 cellWords.forEach { word ->
                     if (recovered.none { norm(it.t) == norm(word.t) && abs(it.r.centerX() - word.r.centerX()) < maxOf(8, word.r.width()) && abs(it.r.centerY() - word.r.centerY()) < maxOf(8, word.r.height()) }) {
