@@ -35,6 +35,11 @@ data class ParsedSchedule(
 private data class TimeRow(val n: Int, val top: Int, val left: Int, val right: Int)
 private data class Header(val label: String, val rect: Rect, val confidence: Int)
 private data class Candidate(val result: ParsedSchedule, val raw: String, val words: List<W>, val score: Int)
+private data class GridColumn(
+    val left: Int, val right: Int, val headerCenterY: Int,
+    val tableLeft: Int, val periodLeft: Int, val periodRight: Int, val timeRight: Int
+)
+private data class GridRead(val parsed: ParsedSchedule, val rawText: String)
 
 object Ocr {
     fun loadBitmap(c: Context, u: Uri): Bitmap {
@@ -129,6 +134,33 @@ object Ocr {
                         .copy(meanConfidence = selected.result.meanConfidence, strategy = selected.result.strategy)
                     if (recovered.foundClass && recovered.blocks.isNotEmpty()) result = recovered
                     if (headerText.isNotBlank()) raw = "$raw\n$headerText"
+                }
+            }
+            if (result.foundTimes) {
+                var targetHeader = headers(recognizedWords, bitmap.width)
+                    .filter { it.label == norm(cls) }
+                    .maxByOrNull { it.confidence }
+                if (targetHeader == null) {
+                    val (headerWords, headerText) = recoverClassHeaders(api, bitmap, recognizedWords, cls)
+                    headerWords.forEach { extra ->
+                        val duplicate = recognizedWords.any { original ->
+                            norm(original.t) == norm(extra.t) && abs(original.r.centerX() - extra.r.centerX()) < maxOf(8, extra.r.width()) &&
+                                abs(original.r.centerY() - extra.r.centerY()) < maxOf(8, extra.r.height())
+                        }
+                        if (!duplicate) recognizedWords.add(extra)
+                    }
+                    targetHeader = headers(recognizedWords, bitmap.width)
+                        .filter { it.label == norm(cls) }
+                        .maxByOrNull { it.confidence }
+                    if (headerText.isNotBlank()) raw = "$raw\nЗаголовки таблицы:\n$headerText"
+                }
+                val gridColumn = targetHeader?.let { findGridColumn(bitmap, it.rect) }
+                if (gridColumn != null) {
+                    val gridRead = readGridColumn(api, bitmap, gridColumn, recognizedWords, selected.result.meanConfidence, cls)
+                    raw = "Уроки $cls по отдельным ячейкам:\n${gridRead.rawText}\n\nТекст всего фото:\n$raw"
+                    if (gridRead.parsed.blocks.isNotEmpty()) {
+                        result = gridRead.parsed
+                    }
                 }
             }
             if (result.blocks.any { it.detectedDay == null }) {
@@ -288,6 +320,194 @@ object Ocr {
             if (last == null || value - last.last() > maxGap) groups.add(mutableListOf(value)) else last.add(value)
         }
         return groups.map { it[it.size / 2] }
+    }
+
+    /** Uses long table rules to recover the exact class column and keep OCR inside its cells. */
+    private fun findGridColumn(source: Bitmap, header: Rect): GridColumn? {
+        val wideRules = scanHorizontalRules(source, 0, source.width, 0, source.height, 0.48)
+        val upper = wideRules.lastOrNull { it < header.centerY() } ?: return null
+        val lower = wideRules.firstOrNull { it > header.centerY() } ?: return null
+        val borders = scanVerticalRules(source, upper, source.height)
+        val headerCenter = header.centerX()
+        val leftIndex = borders.indexOfLast { it < headerCenter }
+        val rightIndex = borders.indexOfFirst { it > headerCenter }
+        if (leftIndex < 0 || rightIndex <= leftIndex || rightIndex >= borders.size || borders.size < 5) return null
+        return GridColumn(
+            left = borders[leftIndex] + 2,
+            right = borders[rightIndex] - 2,
+            headerCenterY = header.centerY(),
+            tableLeft = borders.first() + 1,
+            periodLeft = borders.getOrNull(1) ?: return null,
+            periodRight = borders.getOrNull(2) ?: return null,
+            timeRight = borders.getOrNull(3) ?: return null
+        )
+    }
+
+    private fun scanVerticalRules(source: Bitmap, fromY: Int, toY: Int): List<Int> {
+        val top = fromY.coerceIn(0, source.height - 1)
+        val bottom = toY.coerceIn(top + 1, source.height)
+        val scanHeight = bottom - top
+        val pixels = IntArray(source.width * scanHeight)
+        source.getPixels(pixels, 0, source.width, 0, top, source.width, scanHeight)
+        val hits = mutableListOf<Int>()
+        for (x in 0 until source.width) {
+            var dark = 0
+            for (y in 0 until scanHeight) {
+                val color = pixels[y * source.width + x]
+                if (((color shr 16) and 0xFF) + ((color shr 8) and 0xFF) + (color and 0xFF) < 420) dark++
+            }
+            if (dark >= maxOf(45.0, scanHeight * 0.32)) hits.add(x)
+        }
+        return hits.groupRuns(2)
+    }
+
+    private fun scanHorizontalRules(source: Bitmap, fromX: Int, toX: Int, fromY: Int, toY: Int, coverage: Double): List<Int> {
+        val left = fromX.coerceIn(0, source.width - 1)
+        val right = toX.coerceIn(left + 1, source.width)
+        val top = fromY.coerceIn(0, source.height - 1)
+        val bottom = toY.coerceIn(top + 1, source.height)
+        val scanWidth = right - left
+        val scanHeight = bottom - top
+        val pixels = IntArray(scanWidth * scanHeight)
+        source.getPixels(pixels, 0, scanWidth, left, top, scanWidth, scanHeight)
+        val hits = mutableListOf<Int>()
+        for (y in 0 until scanHeight) {
+            var dark = 0
+            val row = y * scanWidth
+            for (x in 0 until scanWidth) {
+                val color = pixels[row + x]
+                if (((color shr 16) and 0xFF) + ((color shr 8) and 0xFF) + (color and 0xFF) < 420) dark++
+            }
+            if (dark >= scanWidth * coverage) hits.add(top + y)
+        }
+        return hits.groupRuns(2)
+    }
+
+    private fun readGridColumn(api: TessBaseAPI, source: Bitmap, grid: GridColumn, words: List<W>, pageConfidence: Int, targetClass: String): GridRead {
+        val rowRules = scanHorizontalRules(
+            source, grid.tableLeft, grid.timeRight, grid.headerCenterY + 1, source.height, 0.42
+        )
+        val bodyRules = rowRules.filter { it > grid.headerCenterY }
+        if (bodyRules.size < 3) return GridRead(ParsedSchedule(emptyList(), true, false), "Не удалось выделить строки таблицы")
+        val bottom = bodyRules.last()
+        val subjectWhitelist = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzАБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя/.-"
+        api.setVariable(TessBaseAPI.VAR_CHAR_WHITELIST, subjectWhitelist)
+        val (day, dayText) = readGridDay(api, source, grid, bodyRules.first(), bottom)
+        val timeStarts = BELLS.entries.associate { hmt(it.value.first) to it.key }
+        val times = words.mapNotNull { word ->
+            val n = parseBell(word.t, timeStarts) ?: return@mapNotNull null
+            TimeRow(n, word.r.top, word.r.left, word.r.right)
+        }
+
+        val lessons = mutableListOf<Lesson>()
+        val uncertain = mutableSetOf<Int>()
+        val unreadable = mutableListOf<Int>()
+        val confidences = mutableListOf<Int>()
+        val reviewLines = mutableListOf<String>()
+        var fallbackNumber = 0
+        bodyRules.zipWithNext().forEachIndexed { index, (lineTop, lineBottom) ->
+            val rowTop = lineTop + 2
+            val rowBottom = lineBottom - 2
+            val rowHeight = rowBottom - rowTop
+            if (rowHeight !in 14..120) return@forEachIndexed
+            fallbackNumber = maxOf(fallbackNumber + 1, index + 1)
+            val alignedTime = times.filter { it.top in lineTop until lineBottom }
+                .minByOrNull { abs((it.top + 10) - (lineTop + lineBottom) / 2) }
+            val n = alignedTime?.n ?: fallbackNumber
+            if (n !in 1..11) return@forEachIndexed
+
+            val left = grid.left + 2
+            val right = grid.right - 2
+            if (right - left < 24) return@forEachIndexed
+            val crop = Bitmap.createBitmap(source, left, rowTop, right - left, rowHeight)
+            val scale = (86f / rowHeight).coerceIn(1f, 3f)
+            val enlarged = Bitmap.createScaledBitmap(crop, (crop.width * scale).roundToInt(), (crop.height * scale).roundToInt(), true)
+            try {
+                var bestText = ""
+                var bestConfidence = 0
+                var bestScore = Int.MIN_VALUE
+                for (mode in listOf(TessBaseAPI.PageSegMode.PSM_SINGLE_BLOCK, TessBaseAPI.PageSegMode.PSM_AUTO)) {
+                    api.setPageSegMode(mode)
+                    api.setImage(enlarged)
+                    val recognized = api.getUTF8Text().orEmpty().trim()
+                    val cellWords = readWords(api)
+                    val confidence = cellWords.map { it.confidence }.average().takeIf { it.isFinite() }?.roundToInt() ?: 0
+                    val letters = recognized.count(Char::isLetter)
+                    val score = letters * 100 + cellWords.size * 20 + confidence
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestText = if (recognized.isNotBlank()) recognized else cellText(cellWords)
+                        bestConfidence = confidence
+                    }
+                }
+
+                val lesson = cell(n, bestText)
+                val ink = hasInk(source, Rect(left, rowTop, right, rowBottom))
+                if (lesson != null) {
+                    lessons.add(lesson)
+                    confidences.add(bestConfidence)
+                    if (bestConfidence < 42 || lesson.name.length <= 2) uncertain.add(n)
+                    reviewLines.add("$n\t${bestText.replace('\n', ' ').trim()}")
+                } else if (ink && !bestText.trim().startsWith("ПУ", true)) {
+                    unreadable.add(n)
+                    reviewLines.add("$n\t${bestText.replace('\n', ' ').trim().ifBlank { "[текст не прочитан]" }}")
+                } else if (bestText.isNotBlank()) {
+                    reviewLines.add("$n\t${bestText.replace('\n', ' ').trim()}")
+                }
+            } finally {
+                enlarged.recycle()
+                crop.recycle()
+            }
+        }
+
+        val confidence = if (confidences.isEmpty()) pageConfidence else confidences.average().roundToInt()
+        val block = ParsedBlock(lessons.sortedBy { it.n }, day, uncertain, unreadable.distinct(), confidence)
+        val parsed = ParsedSchedule(
+            blocks = if (lessons.isEmpty() && unreadable.isEmpty()) emptyList() else listOf(block),
+            foundClass = true, foundTimes = times.isNotEmpty() || bodyRules.size >= 3,
+            meanConfidence = confidence, strategy = "Таблица · $targetClass по отдельным ячейкам"
+        )
+        val raw = (listOfNotNull(dayText.takeIf { it.isNotBlank() }?.let { "День: $it" }) + reviewLines).joinToString("\n")
+        return GridRead(parsed, raw)
+    }
+
+    private fun readGridDay(api: TessBaseAPI, source: Bitmap, grid: GridColumn, topLine: Int, bottomLine: Int): Pair<Int?, String> {
+        val left = grid.tableLeft + 2
+        val right = grid.periodLeft - 2
+        val top = (topLine + 2).coerceAtLeast(0)
+        val bottom = (bottomLine - 2).coerceAtMost(source.height)
+        if (right - left < 20 || bottom - top < 32) return null to ""
+        val strip = Bitmap.createBitmap(source, left, top, right - left, bottom - top)
+        val detected = mutableListOf<Int>()
+        val raw = mutableListOf<String>()
+        try {
+            for (rotation in listOf(90f, 270f)) {
+                val rotated = Bitmap.createBitmap(strip, 0, 0, strip.width, strip.height, Matrix().apply { postRotate(rotation) }, true)
+                try {
+                    api.setPageSegMode(TessBaseAPI.PageSegMode.PSM_SINGLE_LINE)
+                    api.setImage(rotated)
+                    val text = api.getUTF8Text().orEmpty()
+                    raw.add(text)
+                    dayNumber(text)?.let(detected::add)
+                    readWords(api).mapNotNull { dayNumber(it.t) }.forEach(detected::add)
+                } finally { rotated.recycle() }
+            }
+        } finally { strip.recycle() }
+        return detected.distinct().singleOrNull() to raw.filter { it.isNotBlank() }.joinToString(" ")
+    }
+
+    private fun hasInk(source: Bitmap, rect: Rect): Boolean {
+        val left = rect.left.coerceIn(0, source.width - 1)
+        val top = rect.top.coerceIn(0, source.height - 1)
+        val right = rect.right.coerceIn(left + 1, source.width)
+        val bottom = rect.bottom.coerceIn(top + 1, source.height)
+        val width = right - left
+        val height = bottom - top
+        val pixels = IntArray(width * height)
+        source.getPixels(pixels, 0, width, left, top, width, height)
+        var dark = 0
+        for (color in pixels) if (((color shr 16) and 0xFF) + ((color shr 8) and 0xFF) + (color and 0xFF) < 420) dark++
+        return dark >= maxOf(5.0, pixels.size * 0.002)
     }
 
     /** Reads rotated weekday labels from the narrow table column beside the lesson times. */

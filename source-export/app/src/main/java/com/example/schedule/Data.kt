@@ -79,26 +79,33 @@ fun slots(d: Data, from: LocalDate, days: Int): List<Slot> = (0 until days).flat
 fun hmt(t: LocalTime) = String.format("%d:%02d", t.hour, t.minute)
 fun hm(t: LocalDateTime) = hmt(t.toLocalTime())
 
-class WState(val label: String, val title: String, val sub: String, val next: List<String>)
+class WState(val label: String, val title: String, val sub: String, val next: List<String>, val finish: String)
 
 fun widgetState(d: Data, now: LocalDateTime): WState {
     val today = now.toLocalDate()
     val all = slots(d, today, 8)
     val cur = all.firstOrNull { !now.isBefore(it.start) && now.isBefore(it.end) }
     val fut = all.filter { it.start.isAfter(now) }
+    val todaySlots = all.filter { it.start.toLocalDate() == today }
+    val lastToday = todaySlots.lastOrNull()
+    val finish = when {
+        lastToday == null -> "Сегодня свободный день"
+        lastToday.end.isAfter(now) -> "Свободен в ${hm(lastToday.end)} · ${mins(Duration.between(now, lastToday.end).toMinutes() + 1)}"
+        else -> "На сегодня всё"
+    }
     fun line(s: Slot) = (if (s.start.toLocalDate() == today) "" else DAYS[s.start.dayOfWeek.value - 1] + " ") +
         hm(s.start) + "  " + s.l.name + " " + s.l.room
     val todayLeft = fut.any { it.start.toLocalDate() == today }
     val started = all.any { it.start.toLocalDate() == today && !it.start.isAfter(now) }
     return when {
         cur != null -> WState("СЕЙЧАС · ${cur.l.n} УРОК", cur.l.name, "каб. ${cur.l.room} · до ${hm(cur.end)}",
-            fut.take(2).map(::line))
+            fut.take(2).map(::line), finish)
         todayLeft -> WState(if (started) "ПЕРЕМЕНА" else "СКОРО УРОКИ", "Дальше: " + fut[0].l.name,
-            "каб. ${fut[0].l.room} · в ${hm(fut[0].start)}", fut.drop(1).take(2).map(::line))
+            "каб. ${fut[0].l.room} · в ${hm(fut[0].start)}", fut.drop(1).take(2).map(::line), finish)
         fut.isNotEmpty() -> WState("УРОКИ ЗАКОНЧИЛИСЬ", "Дальше: " + fut[0].l.name,
             "${DAYS[fut[0].start.dayOfWeek.value - 1]} ${hm(fut[0].start)} · каб. ${fut[0].l.room}",
-            fut.drop(1).take(2).map(::line))
-        else -> WState("РАСПИСАНИЕ", "Уроков нет", "", emptyList())
+            fut.drop(1).take(2).map(::line), finish)
+        else -> WState("РАСПИСАНИЕ", "Уроков нет", "", emptyList(), finish)
     }
 }
 

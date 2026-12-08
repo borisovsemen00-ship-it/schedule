@@ -35,7 +35,7 @@ class ScheduleWidget : AppWidgetProvider() {
             rv.setTextViewText(R.id.w_now, w.title)
             rv.setTextViewText(R.id.w_sub, w.sub)
             rv.setTextViewText(R.id.w_n1, w.next.getOrElse(0) { "" }.let { if (it.isEmpty()) it else "Далее · " + it })
-            rv.setTextViewText(R.id.w_n2, w.next.getOrElse(1) { "" })
+            rv.setTextViewText(R.id.w_n2, w.finish)
             rv.setOnClickPendingIntent(
                 R.id.root,
                 PendingIntent.getActivity(c, 0, Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
